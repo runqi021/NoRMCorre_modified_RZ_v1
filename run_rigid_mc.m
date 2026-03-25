@@ -26,9 +26,15 @@ ip = inputParser;
 ip.addRequired('tiffPath', @(s) isstring(s)||ischar(s));
 ip.addParameter('MaxShift', 20, @(x) isnumeric(x)&&isscalar(x)&&x>0);
 ip.addParameter('Template', [], @(x) isnumeric(x)||isempty(x));
+ip.addParameter('InitBatch', 500, @(x) isnumeric(x)&&isscalar(x)&&x>0);
+ip.addParameter('BinWidth', 50, @(x) isnumeric(x)&&isscalar(x)&&x>0);
+ip.addParameter('TossFrames', 0, @(x) isnumeric(x)&&isscalar(x)&&x>=0);
 ip.parse(tiffPath, varargin{:});
-maxShift = ip.Results.MaxShift;
+maxShift   = ip.Results.MaxShift;
 templateIn = ip.Results.Template;
+initBatch  = round(ip.Results.InitBatch);
+binWidth   = round(ip.Results.BinWidth);
+tossFrames = round(ip.Results.TossFrames);
 
 % --- basic checks ---
 tiffPath = char(string(tiffPath));
@@ -51,19 +57,25 @@ toc;
 
 inClass = class(Y);
 
+% --- toss first frames (shutter/PMT artifacts) ---
+if tossFrames > 0 && size(Y,3) > tossFrames
+    Y(:,:,1:tossFrames) = [];
+    fprintf('Tossed first %d frames before MC (%d remaining)\n', tossFrames, size(Y,3));
+end
+
 Y   = single(Y);
 Y   = Y - min(Y(:));       % shift to start at 0
 T   = size(Y, ndims(Y));
 
 % --- set rigid, integer-shift MC parameters ---
-fprintf('max_shift = %d pixels\n', maxShift);
+fprintf('max_shift=%d px, bin_width=%d, init_batch=%d\n', maxShift, binWidth, initBatch);
 options_rigid = NoRMCorreSetParms( ...
     'd1',        size(Y,1), ...
     'd2',        size(Y,2), ...
-    'bin_width', 200, ...
+    'bin_width', binWidth, ...
     'max_shift', maxShift, ...
     'us_fac',    1, ... %20, ...   <--- integer-pixel shifts (no subpixel)
-    'init_batch',200);
+    'init_batch',initBatch);
 
 % --- run NoRMCorre (rigid) ---
 if ~isempty(templateIn)
@@ -78,51 +90,12 @@ else
     toc;
 end
 
-% --- compute motion metrics (optional but useful) ---
-fprintf('Computing motion metrics...\n');
-nnY = quantile(Y(:),0.005);
-mmY = quantile(Y(:),0.995);
-
-[cY, mY, vY]   = motion_metrics(Y,  10);
-[cM1, mM1, vM1]= motion_metrics(M1, 10);
-
-% --- (optional) quick QC figures (comment out if you don't want plots) ---
-figure;
-    ax1 = subplot(2,2,1); imagesc(mY,[nnY,mmY]);  axis equal; axis tight; axis off;
-          title('mean raw data','fontsize',14,'fontweight','bold');
-    ax2 = subplot(2,2,2); imagesc(mM1,[nnY,mmY]); axis equal; axis tight; axis off;
-          title('mean rigid corrected','fontsize',14,'fontweight','bold');
-    subplot(2,2,3); plot(1:T, cY, 1:T, cM1);
-          legend('raw','rigid'); title('correlation coefficients','fontsize',14,'fontweight','bold');
-    subplot(2,2,4);
-          scatter(cY, cM1); hold on;
-          plot([0.9*min(cY),1.05*max(cM1)], [0.9*min(cY),1.05*max(cM1)], '--r');
-          axis square;
-          xlabel('raw','fontsize',14,'fontweight','bold');
-          ylabel('rigid','fontsize',14,'fontweight','bold');
-    linkaxes([ax1,ax2],'xy');
-
-% shifts plot
-shifts_r = squeeze(cat(3,shifts1(:).shifts));
-figure;
-    ax1 = subplot(2,1,1); hold on;
-          plot(shifts_r(:,1),'--k','linewidth',2);
-          title('displacements along x','fontsize',14,'fontweight','bold');
-          set(gca,'Xtick',[]);
-    ax2 = subplot(2,1,2); hold on;
-          plot(shifts_r(:,2),'--k','linewidth',2);
-          title('displacements along y','fontsize',14,'fontweight','bold');
-          xlabel('timestep','fontsize',14,'fontweight','bold');
-    linkaxes([ax1,ax2],'x');
-
-% --- save rigid-corrected movie as 16-bit TIFF next to input ---
+% --- save corrected movie as TIFF first (protect expensive MC result) ---
 [folder, base, ext] = fileparts(tiffPath);
-outname = fullfile(folder, [base '_MC' ext]);
+folder = char(folder); base = char(base); ext = char(ext);
+outname = char(fullfile(folder, [base '_MC' ext]));
 
 mc = M1;
-% clamp and cast to uint16
-%mc(mc < 0)      = 0;
-%mc(mc > 65535)  = 65535;
 switch inClass
     case {'uint8','uint16','uint32'}
         mc(mc < 0) = 0;
@@ -138,18 +111,14 @@ switch inClass
         mc = cast(mc, inClass);
 
     otherwise
-        % leave as single (or whatever) if it was float
-        % If you want strictly 'single', uncomment:
-        % V_masked = single(V_masked);
+        % leave as single
 end
 
 fprintf('Saving motion-corrected movie to:\n%s\n', outname);
 
-T = size(mc,3);
-
-for t = 1:T
+Tsave = size(mc,3);
+for t = 1:Tsave
     frOut = mc(:,:,t);
-
     if t == 1
         imwrite(frOut, outname, 'Compression', 'none');
     else
@@ -157,7 +126,15 @@ for t = 1:T
     end
 end
 
-% --- pack outputs and save MC_output .mat ---
+% --- compute motion metrics ---
+fprintf('Computing motion metrics...\n');
+nnY = quantile(Y(:),0.005);
+mmY = quantile(Y(:),0.995);
+
+[cY, mY, vY]   = motion_metrics(Y,  10);
+[cM1, mM1, vM1]= motion_metrics(M1, 10);
+
+% --- pack outputs and save .mat ---
 metrics = struct();
 metrics.cY   = cY;
 metrics.cM1  = cM1;
@@ -167,16 +144,64 @@ metrics.vY   = vY;
 metrics.vM1  = vM1;
 
 mcOut = struct();
-mcOut.mc_path  = outname;
-mcOut.shifts   = shifts1;
-mcOut.template = template1;
-mcOut.options  = options_rigid;
-mcOut.metrics  = metrics;
+mcOut.mc_path   = outname;
+mcOut.shifts    = shifts1;
+mcOut.template  = template1;
+mcOut.options   = options_rigid;
+mcOut.metrics   = metrics;
+mcOut.qc_png    = '';
+mcOut.shift_png = '';
 
-outMat = fullfile(folder, [base '_MC_output.mat']);
+outMat = char(fullfile(folder, [base '_MC_output.mat']));
 save(outMat, 'mcOut', '-v7.3');
-
 fprintf('Saved MC metadata to:\n%s\n', outMat);
+
+% --- QC figures (try-catch so a figure error never loses MC results) ---
+try
+    fig1 = figure;
+        ax1 = subplot(2,2,1); imagesc(mY,[nnY,mmY]);  axis equal; axis tight; axis off;
+              title('mean raw data','fontsize',14,'fontweight','bold');
+        ax2 = subplot(2,2,2); imagesc(mM1,[nnY,mmY]); axis equal; axis tight; axis off;
+              title('mean rigid corrected','fontsize',14,'fontweight','bold');
+        subplot(2,2,3); plot(1:T, cY, 1:T, cM1);
+              legend('raw','rigid'); title('correlation coefficients','fontsize',14,'fontweight','bold');
+        subplot(2,2,4);
+              scatter(cY, cM1); hold on;
+              plot([0.9*min(cY),1.05*max(cM1)], [0.9*min(cY),1.05*max(cM1)], '--r');
+              axis square;
+              xlabel('raw','fontsize',14,'fontweight','bold');
+              ylabel('rigid','fontsize',14,'fontweight','bold');
+        linkaxes([ax1,ax2],'xy');
+
+    qcPng = char(fullfile(folder, [base '_MC_QC.png']));
+    exportgraphics(fig1, qcPng, "Resolution", 200);
+    close(fig1);
+
+    % shifts plot
+    shifts_r = squeeze(cat(3,shifts1(:).shifts));
+    fig2 = figure;
+        ax1 = subplot(2,1,1); hold on;
+              plot(shifts_r(:,1),'--k','linewidth',2);
+              title('displacements along x','fontsize',14,'fontweight','bold');
+              set(gca,'Xtick',[]);
+        ax2 = subplot(2,1,2); hold on;
+              plot(shifts_r(:,2),'--k','linewidth',2);
+              title('displacements along y','fontsize',14,'fontweight','bold');
+              xlabel('timestep','fontsize',14,'fontweight','bold');
+        linkaxes([ax1,ax2],'x');
+
+    shiftPng = char(fullfile(folder, [base '_MC_shifts.png']));
+    exportgraphics(fig2, shiftPng, "Resolution", 200);
+    close(fig2);
+
+    % update mcOut with QC paths and re-save
+    mcOut.qc_png    = qcPng;
+    mcOut.shift_png = shiftPng;
+    save(outMat, 'mcOut', '-v7.3');
+catch ME
+    fprintf('WARNING: QC figure failed (%s) — MC results are saved.\n', ME.message);
+end
+
 fprintf('Rigid MC complete.\n');
 
 end
